@@ -12,6 +12,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"sync"
 
 	"github.com/kunju004/Sentinel/internal/config"
+	"github.com/kunju004/Sentinel/internal/middleware"
 	"github.com/kunju004/Sentinel/internal/router"
 	"github.com/kunju004/Sentinel/internal/upstream"
 )
@@ -46,8 +48,13 @@ type Handler struct {
 
 type routeProxy struct {
 	name string
-	rp   *httputil.ReverseProxy
+	h    http.Handler // the ReverseProxy, optionally wrapped by per-route middleware
 }
+
+// WrapFunc lets the caller add per-route middleware (rate limiting,
+// inspection) around a route's reverse proxy. It runs once per route at
+// startup, never per request.
+type WrapFunc func(rt config.Route, h http.Handler) (http.Handler, error)
 
 // RouteName reports which route matched, for logging and metrics. It returns
 // "" when nothing matches.
@@ -60,7 +67,7 @@ func (h *Handler) RouteName(r *http.Request) string {
 
 // New builds the handler. pools must contain every upstream named by a route
 // (guaranteed by config validation).
-func New(cfg *config.Config, pools map[string]*upstream.Pool, log *slog.Logger) *Handler {
+func New(cfg *config.Config, pools map[string]*upstream.Pool, log *slog.Logger, wrap WrapFunc) (*Handler, error) {
 	h := &Handler{
 		router:  router.New(cfg.Routes),
 		maxBody: cfg.Limits.MaxBodyBytes,
@@ -73,29 +80,34 @@ func New(cfg *config.Config, pools map[string]*upstream.Pool, log *slog.Logger) 
 	for _, rt := range cfg.Routes {
 		pool := pools[rt.Upstream]
 		strip := rt.StripPrefix
-		h.routes = append(h.routes, &routeProxy{
-			name: rt.Name,
-			rp: &httputil.ReverseProxy{
-				Rewrite: func(pr *httputil.ProxyRequest) {
-					pr.Out.URL.Scheme, pr.Out.URL.Host = "http", placeholderHost
-					// Empty Host => the transport sends the chosen target's
-					// own host, which is what virtual-hosted upstreams expect.
-					pr.Out.Host = ""
-					if strip != "" {
-						stripPrefix(pr.Out.URL, strip)
-					}
-					// Replaces any client-supplied Forwarded/X-Forwarded-*
-					// (ReverseProxy removes them before Rewrite runs), so a
-					// client cannot spoof its address to the upstream.
-					pr.SetXForwarded()
-				},
-				Transport:    pool,
-				BufferPool:   bufs,
-				ErrorHandler: h.errorHandler(rt.Name, pool.Name),
+		rp := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.Out.URL.Scheme, pr.Out.URL.Host = "http", placeholderHost
+				// Empty Host => the transport sends the chosen target's
+				// own host, which is what virtual-hosted upstreams expect.
+				pr.Out.Host = ""
+				if strip != "" {
+					stripPrefix(pr.Out.URL, strip)
+				}
+				// Replaces any client-supplied Forwarded/X-Forwarded-*
+				// (ReverseProxy removes them before Rewrite runs), so a
+				// client cannot spoof its address to the upstream.
+				pr.SetXForwarded()
 			},
-		})
+			Transport:    pool,
+			BufferPool:   bufs,
+			ErrorHandler: h.errorHandler(rt.Name, pool.Name),
+		}
+		var next http.Handler = rp
+		if wrap != nil {
+			var err error
+			if next, err = wrap(rt, rp); err != nil {
+				return nil, fmt.Errorf("route %q: %w", rt.Name, err)
+			}
+		}
+		h.routes = append(h.routes, &routeProxy{name: rt.Name, h: next})
 	}
-	return h
+	return h, nil
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -107,13 +119,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.maxBody > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, h.maxBody)
 	}
-	h.routes[i].rp.ServeHTTP(w, r)
+	middleware.SetRoute(r.Context(), h.routes[i].name)
+	h.routes[i].h.ServeHTTP(w, r)
 }
 
 func (h *Handler) errorHandler(route, pool string) func(http.ResponseWriter, *http.Request, error) {
 	return func(w http.ResponseWriter, r *http.Request, err error) {
 		status, msg := StatusFor(err)
 		h.log.LogAttrs(r.Context(), slog.LevelWarn, "proxy error",
+			slog.String("request_id", middleware.RequestIDOf(r.Context())),
 			slog.String("route", route), slog.String("upstream", pool),
 			slog.Int("status", status), slog.String("error", err.Error()))
 		if status == StatusClientClosedRequest {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kunju004/Sentinel/internal/config"
+	"github.com/kunju004/Sentinel/internal/middleware"
 	"github.com/kunju004/Sentinel/internal/proxy"
 	"github.com/kunju004/Sentinel/internal/tlsutil"
 	"github.com/kunju004/Sentinel/internal/upstream"
@@ -33,9 +34,14 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		})
 	}
 
+	handler, err := BuildHandler(ctx, cfg, pools, log)
+	if err != nil {
+		return err
+	}
+
 	data := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           proxy.New(cfg, pools, log),
+		Handler:           handler,
 		ReadHeaderTimeout: cfg.Limits.ReadHeaderTimeout,
 		IdleTimeout:       cfg.Limits.IdleTimeout,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelError),
@@ -101,4 +107,23 @@ func adminMux(pools map[string]*upstream.Pool) *http.ServeMux {
 		w.Write([]byte("ready\n"))
 	})
 	return mux
+}
+
+// BuildHandler assembles the full data-plane handler: global middleware
+// around the router/proxy, with per-route middleware (rate limit, inspection)
+// built once at startup. ctx scopes the limiters' background sweepers.
+func BuildHandler(ctx context.Context, cfg *config.Config, pools map[string]*upstream.Pool, log *slog.Logger) (http.Handler, error) {
+	gw, err := proxy.New(cfg, pools, log, func(rt config.Route, h http.Handler) (http.Handler, error) {
+		return middleware.ForRoute(ctx, rt, h, log)
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Outermost first: the ID must exist before anything logs; the access log
+	// wraps Recover so a panic still produces a 500 log line.
+	return middleware.Chain(gw,
+		middleware.RequestID,
+		middleware.AccessLog(log),
+		middleware.Recover(log),
+	), nil
 }

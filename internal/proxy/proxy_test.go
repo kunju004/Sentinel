@@ -34,7 +34,11 @@ func gateway(t *testing.T, yaml string) (*httptest.Server, map[string]*upstream.
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(New(cfg, pools, quiet))
+	h, err := New(cfg, pools, quiet, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv, pools
 }
