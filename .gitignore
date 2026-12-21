@@ -1,0 +1,29 @@
+# Binaries
+/bin/
+/sentinel
+*.exe
+*.test
+*.out
+
+# Go
+vendor/
+coverage.txt
+coverage.html
+
+# Generated TLS material (created by scripts/gen-certs.sh, never committed)
+/certs/
+*.pem
+*.key
+*.crt
+*.csr
+
+# Benchmark raw output
+/bench/results/*.raw
+/bench/results/*.tmp
+
+# Local env / editor
+.env
+.env.*
+.idea/
+.vscode/
+.DS_Store
