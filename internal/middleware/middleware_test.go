@@ -193,3 +193,16 @@ func TestBodyKind(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkNewID(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		newID()
+	}
+}
+
+func BenchmarkValidID(b *testing.B) {
+	for b.Loop() {
+		validID("0123456789abcdef0123456789abcdef")
+	}
+}
