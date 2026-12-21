@@ -1,0 +1,99 @@
+# Sentinel demo stack: gateway + 3 demo upstreams + Prometheus + Grafana.
+#
+#   make certs            # one-time: generate throwaway TLS certs into ./certs
+#   docker compose up --build
+#
+# Data plane:  https://localhost:8443   (trust ./certs/ca.pem, or curl --cacert)
+# Admin:       http://127.0.0.1:9092    (/metrics /readyz)  -- localhost only
+# Prometheus:  http://127.0.0.1:9091
+# Grafana:     http://127.0.0.1:3000    (admin / $GRAFANA_ADMIN_PASSWORD, default "admin")
+name: sentinel
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  gateway:
+    <<: *hardened
+    build: { context: ., target: gateway, args: { VERSION: "${SENTINEL_VERSION:-dev}" } }
+    image: sentinel-gateway:local
+    ports:
+      - "8443:8443"            # data plane (TLS)
+      - "127.0.0.1:9092:9090"  # admin: never expose publicly
+    volumes:
+      - ./deploy/sentinel.compose.yaml:/etc/sentinel/sentinel.yaml:ro
+      - ./certs:/certs:ro
+    depends_on:
+      upstream-a: { condition: service_healthy }
+      upstream-b: { condition: service_healthy }
+      upstream-c: { condition: service_healthy }
+
+  upstream-a:
+    <<: *hardened
+    build: { context: ., target: demo-upstream }
+    image: sentinel-demo-upstream:local
+    environment: { NAME: upstream-a, LISTEN: ":8080" }
+    healthcheck: &upstream-health
+      test: ["CMD", "/demo-upstream", "-healthcheck", "http://127.0.0.1:8080/healthz"]
+      interval: 3s
+      timeout: 2s
+      retries: 5
+      start_period: 2s
+
+  upstream-b:
+    <<: *hardened
+    build: { context: ., target: demo-upstream }
+    image: sentinel-demo-upstream:local
+    environment: { NAME: upstream-b, LISTEN: ":8080" }
+    healthcheck: *upstream-health
+
+  # Requires a client certificate signed by the demo CA (mutual TLS).
+  upstream-c:
+    <<: *hardened
+    build: { context: ., target: demo-upstream }
+    image: sentinel-demo-upstream:local
+    environment:
+      NAME: upstream-c
+      LISTEN: ":8443"
+      HEALTH_LISTEN: ":8081"     # plain /healthz for the container health check only
+      CERT_FILE: /certs/upstream-c.pem
+      KEY_FILE: /certs/upstream-c.key
+      CLIENT_CA_FILE: /certs/ca.pem
+    volumes:
+      - ./certs:/certs:ro
+    healthcheck:
+      test: ["CMD", "/demo-upstream", "-healthcheck", "http://127.0.0.1:8081/healthz"]
+      interval: 3s
+      timeout: 2s
+      retries: 5
+      start_period: 2s
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9091:9090"
+    depends_on: [gateway]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on: [prometheus]

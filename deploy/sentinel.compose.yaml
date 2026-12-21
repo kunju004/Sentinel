@@ -1,0 +1,81 @@
+# Gateway configuration for the Docker Compose demo (see docker-compose.yml).
+# Hostnames are Compose service names; /certs is the bind-mounted ./certs dir.
+
+listen: ":8443"          # TLS-terminating data plane
+admin_listen: ":9090"    # /healthz /readyz /metrics (published on 127.0.0.1 only)
+
+tls:
+  cert_file: /certs/server.pem
+  key_file: /certs/server.key
+  min_version: "1.2"
+
+log:
+  level: info
+
+limits:
+  max_body_bytes: 1048576
+  read_header_timeout: 5s
+  idle_timeout: 60s
+
+upstreams:
+  # Two plain-HTTP backends, balanced by least in-flight requests.
+  - name: api
+    strategy: least_conn
+    retries: 1
+    request_timeout: 5s
+    targets:
+      - url: "http://upstream-a:8080"
+      - url: "http://upstream-b:8080"
+    health_check:
+      path: /healthz
+      interval: 2s
+      timeout: 1s
+      unhealthy_threshold: 2
+      healthy_threshold: 2
+
+  # One backend that REQUIRES a client certificate: the gateway authenticates
+  # to it with mutual TLS (client.pem), and verifies its cert against ca.pem.
+  - name: secure
+    request_timeout: 5s
+    targets:
+      - url: "https://upstream-c:8443"
+    health_check:
+      path: /healthz
+      interval: 2s
+      timeout: 1s
+    tls:
+      ca_file: /certs/ca.pem
+      cert_file: /certs/client.pem
+      key_file: /certs/client.key
+      server_name: upstream-c
+
+routes:
+  # Path-based routing, prefix stripped, full protection.
+  - name: api
+    match: { path_prefix: "/api/" }
+    upstream: api
+    strip_prefix: /api
+    rate_limit: { rate: 50, burst: 100, key: ip }
+    inspect: { sql_injection: true, path_traversal: true, mode: block }
+
+  # Path-based route to the mTLS upstream.
+  - name: secure
+    match: { path_prefix: "/secure/" }
+    upstream: secure
+    strip_prefix: /secure
+    rate_limit: { rate: 20, burst: 40, key: ip }
+    inspect: { sql_injection: true, path_traversal: true }
+
+  # Host-based routing: any path on secure.localhost goes to the mTLS upstream.
+  - name: secure-host
+    match: { host: "secure.localhost", path_prefix: "/" }
+    upstream: secure
+    inspect: { sql_injection: true, path_traversal: true }
+
+  # Catch-all in log_only ("shadow") mode: attacks are logged and counted but
+  # NOT blocked. This is the safe way to roll the filters out: watch what would
+  # be blocked, fix false positives, then switch the route to mode: block.
+  - name: default
+    match: { path_prefix: "/" }
+    upstream: api
+    inspect: { sql_injection: true, path_traversal: true, mode: log_only }
