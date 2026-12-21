@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Build, vet, format, module hygiene and the full test suite under the race detector.
+  test:
+    name: build / vet / test -race
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod   # single source of truth for the toolchain version
+          cache: true
+
+      - name: go mod tidy is a no-op
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then echo "needs gofmt:"; echo "$out"; exit 1; fi
+
+      - name: build
+        run: go build ./...
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test -race (with cross-package coverage)
+        run: go test -race -count=1 -coverpkg=./internal/... -coverprofile=coverage.txt ./...
+
+      - name: coverage summary
+        run: |
+          {
+            echo "### Coverage (internal packages, cross-package)"
+            echo '```'
+            go tool cover -func=coverage.txt | tail -1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.txt
+
+  # Real binaries, real TLS/mTLS, no Docker: the same 45 assertions the Compose job runs.
+  smoke:
+    name: end-to-end smoke (local processes)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: ./scripts/smoke.sh local
+
+  # Latency / throughput / limiter-accuracy harness. Exits non-zero if limiter
+  # accuracy leaves its tolerance or any request errors during load. Throughput
+  # is NOT asserted: shared CI runners are far too noisy for that to be honest.
+  benchmark:
+    name: benchmark
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: microbenchmarks (filters, limiter, router, balancer)
+        run: |
+          go test -run '^$' -bench . -benchmem -benchtime 1s ./internal/... | tee bench-micro.txt
+
+      - name: load + limiter-accuracy harness
+        run: |
+          go build -o bin/sentinel-bench ./cmd/sentinel-bench
+          ./bin/sentinel-bench -duration 3s -warmup 1s -runs 1 -conc 1,32 -accuracy-duration 3s -out bench/results
+
+      - name: publish results
+        if: always()
+        run: |
+          {
+            echo "## Benchmark results (GitHub-hosted runner: indicative only)"
+            cat bench/results/results.md 2>/dev/null || true
+            echo
+            echo "### Microbenchmarks"
+            echo '```'
+            cat bench-micro.txt 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-results
+          path: |
+            bench/results/results.json
+            bench/results/results.md
+            bench-micro.txt
+
+  # The actual Docker Compose stack: images build, the gateway talks mTLS to an
+  # upstream, Prometheus scrapes it and Grafana loads the provisioned dashboard.
+  compose:
+    name: docker compose stack
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: validate compose file
+        run: |
+          ./scripts/gen-certs.sh certs
+          docker compose config -q
+      - name: up + end-to-end assertions
+        run: ./scripts/smoke.sh compose
+      - name: logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=100
