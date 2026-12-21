@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kunju004/Sentinel/internal/config"
+	"github.com/kunju004/Sentinel/internal/metrics"
 	"github.com/kunju004/Sentinel/internal/upstream"
 )
 
@@ -52,6 +53,7 @@ type stack struct {
 	upHits   atomic.Int64
 	lastBody atomic.Value // []byte
 	lastID   atomic.Value // string
+	metrics  *metrics.Metrics
 }
 
 // newStack runs a gateway over one upstream that records what it receives.
@@ -84,10 +86,11 @@ func newStack(t *testing.T, routesYAML string) *stack {
 	if err != nil {
 		t.Fatal(err)
 	}
+	st.metrics = metrics.New(pools)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	log := slog.New(slog.NewJSONHandler(st.logs, nil))
-	h, err := BuildHandler(ctx, cfg, pools, log)
+	h, err := BuildHandler(ctx, cfg, pools, log, st.metrics)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,5 +407,44 @@ func TestFullStack_ConcurrentRace(t *testing.T) {
 	wg.Wait()
 	if bad.Load() != 0 {
 		t.Fatalf("%d unexpected responses under concurrency", bad.Load())
+	}
+}
+
+func TestMetrics_EndToEnd(t *testing.T) {
+	st := newStack(t, `
+  - {name: api, upstream: u, match: {path_prefix: "/api/"}, rate_limit: {rate: 1, burst: 2}, inspect: {sql_injection: true}}
+`)
+	for range 4 { // 2 allowed, 2 rate limited
+		st.do(t, "GET", "/api/x", nil, "")
+	}
+	st.do(t, "GET", "/nowhere", nil, "")
+	// A fresh client IP is not possible on loopback, so use the header key route instead.
+	scrape := func() string {
+		rec := httptest.NewRecorder()
+		st.metrics.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+		return rec.Body.String()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var out string
+	for time.Now().Before(deadline) {
+		out = scrape()
+		// End() runs after the response is written, so poll briefly.
+		if strings.Contains(out, `sentinel_requests_total{code="404",method="GET",route="none"} 1`) &&
+			strings.Contains(out, `sentinel_requests_total{code="429",method="GET",route="api"} 2`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, w := range []string{
+		`sentinel_requests_total{code="200",method="GET",route="api"} 2`,
+		`sentinel_requests_total{code="429",method="GET",route="api"} 2`,
+		`sentinel_requests_total{code="404",method="GET",route="none"} 1`,
+		`sentinel_blocked_total{reason="rate_limit",route="api",rule="none"} 2`,
+		`sentinel_request_duration_seconds_count{route="api"} 4`,
+		`sentinel_upstream_healthy{target="`,
+	} {
+		if !strings.Contains(out, w) {
+			t.Errorf("scrape missing %q", w)
+		}
 	}
 }

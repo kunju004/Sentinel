@@ -22,7 +22,7 @@ routes: [{name: r, upstream: a}]`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux := adminMux(pools)
+	mux := adminMux(pools, nil)
 	code := func(path string) int {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))

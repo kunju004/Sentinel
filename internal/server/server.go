@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kunju004/Sentinel/internal/config"
+	"github.com/kunju004/Sentinel/internal/metrics"
 	"github.com/kunju004/Sentinel/internal/middleware"
 	"github.com/kunju004/Sentinel/internal/proxy"
 	"github.com/kunju004/Sentinel/internal/tlsutil"
@@ -26,15 +27,17 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		return err
 	}
 
+	m := metrics.New(pools)
 	healthCtx, stopHealth := context.WithCancel(ctx)
 	defer stopHealth()
 	for _, p := range pools {
 		p.StartHealth(healthCtx, func(t *upstream.Target, healthy bool) {
 			log.Warn("upstream health changed", "upstream", p.Name, "target", t.Host(), "healthy", healthy)
+			m.HealthChanged(p.Name, t.Host(), healthy)
 		})
 	}
 
-	handler, err := BuildHandler(ctx, cfg, pools, log)
+	handler, err := BuildHandler(ctx, cfg, pools, log, m)
 	if err != nil {
 		return err
 	}
@@ -53,7 +56,7 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	}
 	admin := &http.Server{
 		Addr:              cfg.AdminListen,
-		Handler:           adminMux(pools),
+		Handler:           adminMux(pools, m.Handler()),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -89,10 +92,10 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	return runErr
 }
 
-// adminMux serves liveness and readiness. /healthz says "the process is up";
+// adminMux serves liveness, readiness and (if metricsH != nil) /metrics. /healthz says "the process is up";
 // /readyz says "every pool has at least one healthy target", which is what an
 // orchestrator should gate traffic on.
-func adminMux(pools map[string]*upstream.Pool) *http.ServeMux {
+func adminMux(pools map[string]*upstream.Pool, metricsH http.Handler) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok\n"))
@@ -106,13 +109,16 @@ func adminMux(pools map[string]*upstream.Pool) *http.ServeMux {
 		}
 		w.Write([]byte("ready\n"))
 	})
+	if metricsH != nil {
+		mux.Handle("GET /metrics", metricsH)
+	}
 	return mux
 }
 
 // BuildHandler assembles the full data-plane handler: global middleware
 // around the router/proxy, with per-route middleware (rate limit, inspection)
 // built once at startup. ctx scopes the limiters' background sweepers.
-func BuildHandler(ctx context.Context, cfg *config.Config, pools map[string]*upstream.Pool, log *slog.Logger) (http.Handler, error) {
+func BuildHandler(ctx context.Context, cfg *config.Config, pools map[string]*upstream.Pool, log *slog.Logger, m *metrics.Metrics) (http.Handler, error) {
 	gw, err := proxy.New(cfg, pools, log, func(rt config.Route, h http.Handler) (http.Handler, error) {
 		return middleware.ForRoute(ctx, rt, h, log)
 	})
@@ -121,9 +127,13 @@ func BuildHandler(ctx context.Context, cfg *config.Config, pools map[string]*ups
 	}
 	// Outermost first: the ID must exist before anything logs; the access log
 	// wraps Recover so a panic still produces a 500 log line.
+	var obs middleware.Observer // nil interface (not a typed nil) when metrics are off
+	if m != nil {
+		obs = m
+	}
 	return middleware.Chain(gw,
 		middleware.RequestID,
-		middleware.AccessLog(log),
+		middleware.AccessLog(log, obs),
 		middleware.Recover(log),
 	), nil
 }

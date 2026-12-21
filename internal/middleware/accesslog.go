@@ -7,17 +7,23 @@ import (
 	"time"
 )
 
-// AccessLog writes one structured JSON line per request, after it completes.
+// AccessLog writes one structured JSON line per request, after it completes,
+// and reports the same facts to obs (may be nil) so logs and metrics can never
+// disagree about status or duration.
 //
 // The query string is deliberately NOT logged: it routinely carries tokens and
 // personal data. The path, route, status, size, latency and request ID are
 // enough to correlate with upstream logs via X-Request-ID.
-func AccessLog(log *slog.Logger) Middleware {
+func AccessLog(log *slog.Logger, obs Observer) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
+			if obs != nil {
+				obs.Begin()
+			}
 			rec := &statusRecorder{ResponseWriter: w}
 			next.ServeHTTP(rec, r)
+			elapsed := time.Since(start)
 
 			status := rec.status
 			if status == 0 {
@@ -34,7 +40,7 @@ func AccessLog(log *slog.Logger) Middleware {
 				slog.String("path", r.URL.Path),
 				slog.Int("status", status),
 				slog.Int64("bytes", rec.bytes),
-				slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000),
+				slog.Float64("duration_ms", float64(elapsed.Microseconds())/1000),
 				slog.String("remote_ip", remoteIP(r.RemoteAddr)),
 				slog.String("user_agent", r.UserAgent()),
 			}
@@ -45,6 +51,14 @@ func AccessLog(log *slog.Logger) Middleware {
 				}
 			}
 			log.LogAttrs(r.Context(), level, "request", attrs...)
+
+			if obs != nil {
+				o := Observation{Method: r.Method, Status: status, Bytes: rec.bytes, Duration: elapsed}
+				if in := InfoFrom(r.Context()); in != nil {
+					o.Route, o.Blocked = in.Route, in.Blocked
+				}
+				obs.End(o)
+			}
 		})
 	}
 }
