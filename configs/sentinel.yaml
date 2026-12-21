@@ -1,0 +1,17 @@
+# Minimal local config: gateway on :8080 proxying to two upstreams you run yourself.
+listen: ":8080"
+admin_listen: ":9090"
+
+upstreams:
+  - name: api
+    strategy: round_robin
+    retries: 1
+    targets:
+      - url: "http://127.0.0.1:9001"
+      - url: "http://127.0.0.1:9002"
+    health_check: { path: /healthz, interval: 2s, timeout: 1s }
+
+routes:
+  - name: api
+    match: { path_prefix: "/" }
+    upstream: api
